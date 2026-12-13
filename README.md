@@ -25,6 +25,27 @@ Everything runs on your machine. Your data never leaves.
 
 ---
 
+## Screenshots
+
+All taken in airplane mode: chat, voice and the models run on the laptop.
+
+**Voice call**, speaking and listening, with live transcription:
+
+![Voice call while the assistant is speaking](docs/screenshots/voice-speaking.png)
+![Voice call while the assistant is listening](docs/screenshots/voice-listening.png)
+
+**Chat**
+
+![Chat answering a question about the user's work](docs/screenshots/chat.png)
+
+**Knowledge graph**
+
+![Knowledge graph of extracted entities](docs/screenshots/knowledge-graph.png)
+
+**Answering on the NPU**, at 95% NPU and 4% CPU usage:
+
+![System monitor beside a chat answer being generated](docs/screenshots/npu-usage.png)
+
 ## Architecture
 
 ```
