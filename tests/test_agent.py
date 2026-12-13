@@ -1,7 +1,7 @@
 """Agent loop, tool plumbing, and the streaming wire client.
 
-The wire-format expectations encoded here were measured against FLM v1.0.5 and
-Ollama; see llm_stream's docstring. The loop guards each correspond to a
+The wire-format expectations encoded here were measured against FLM v1.0.5
+(re-verified on v1.0.10) and Ollama; see llm_stream's docstring. The loop guards each correspond to a
 failure actually observed while testing against the live model.
 """
 

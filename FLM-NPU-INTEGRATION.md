@@ -7,7 +7,8 @@ Status: **working, verified end-to-end 2026-09-13.** App serves chat on the NPU
 (`qwen3.5:4b` via FLM) as an **agent**: the knowledge base is a tool the model
 calls, retrieval is no longer a fixed pipeline stage, and tokens stream live to
 the UI. Transparent fallback to local Ollama; shutdown never kills the NPU
-mid-generation.
+mid-generation. **Re-verified on FLM v1.0.10, 2026-10-24** — no code changes
+needed (§10).
 
 **Model choice is forced by tool calling.** `gpt-oss:20b` is the stronger
 synthesiser and was briefly the default, but its model card says *"Tool Calling
@@ -91,9 +92,11 @@ sync `chat()` yielded as a single SSE chunk.
   stable across dozens of requests
 
 What changed is not known precisely — v1.0.5, the memlock fix, `-q 1`, and a
-different model all moved at once. Emulated streaming has been **removed**; the
-UI now streams tokens live. If a wedge ever returns, the fallback is to stop
-passing `stream: true` in `llm_stream.stream_chat`.
+different model all moved at once. Still stable on **v1.0.10** (2026-10-24): a
+~2500-token prompt streamed to `[DONE]` with the API alive afterwards.
+Emulated streaming has been **removed**; the UI now streams tokens live. If a
+wedge ever returns, the fallback is to stop passing `stream: true` in
+`llm_stream.stream_chat`.
 
 ### 3b. Tools are silently dropped on the Ollama-format endpoint
 The single most important wire fact, and it fails **silently**:
@@ -236,11 +239,14 @@ Result: waiting happens in our process; FLM's queue stays empty.
 
 ## 5. Safe shutdown — never kill the NPU mid-call
 
-Dropping an open HTTP stream to FLM mid-generation is what crashed it. So:
+Dropping an open HTTP stream to FLM mid-generation is what crashed it (v1.0.5).
+On v1.0.10 FLM cancels the request cleanly instead, but before v1.0.12 it leaks a
+connection slot per dropped stream — see §5a. So:
 
 - **Cooperative cancel** (`jobs.py` + `chat.py`): once `job.streaming` is set, a
-  cancel is *not* a task kill. The runner stops emitting/persisting but **drains
-  the stream to completion**, so the model finishes cleanly. (Before the stream
+  cancel is *not* a task kill. The runner stops emitting/persisting and then
+  either **drops the stream** (FLM ≥ v1.0.12, §5a) or **drains it to
+  completion** (older FLM), so the model finishes cleanly. (Before the stream
   opens — retrieval/compaction — cancel is still an instant hard cancel; a
   cancelled `asyncio.to_thread` still lets its in-flight sync HTTP call finish,
   so the connection is never torn down mid-request.)
@@ -251,6 +257,72 @@ Dropping an open HTTP stream to FLM mid-generation is what crashed it. So:
   300s).
 - **uvicorn** runs with `--timeout-graceful-shutdown` so SSE connections (which
   hold a running job) are awaited rather than severed.
+
+Shutdown still drains rather than aborts, so an answer in flight is finished
+and saved.
+
+### 5a. Aborting a generation — FLM v1.0.12+ (2026-10-24, updated 2026-11-08)
+
+`flm serve` before **v1.0.12** leaks one connection slot per client that drops a
+stream (ROCm/FastFlowLM#680); at the `-s 4` limit it refuses every connection
+until restarted, and all chat silently falls back to Ollama. Upstream fixed it
+in commit `120ab796` ("release the connection slot exactly once, however a
+connection ends"), released in v1.0.12. With the fix, dropping a stream is safe
+and is the fast way to cancel.
+
+Before that release we ran `fastflowlm 1.0.10+slotfix1`, a local rebuild with
+noamsto's `connection-slot-release.patch` from the #680 thread
+(`~/Desktop/Personal_voice_assistant/tools/flm-slotfix`). It is superseded by
+the official package and no longer needs to be held or rebuilt.
+
+**`FLM_ABORT_ON_CANCEL`** (default `auto`) picks the cancel strategy:
+`auto` → drop streams iff the installed package is v1.0.12 or later, or a
+`+slotfix` rebuild (and `LLM_HOST` is local); `true`/`false` force it. Resolved once per process in
+`llm_stream.can_abort`, which logs the decision.
+
+**Measured on the 1.0.10+slotfix1 build** (`qwen3.5:4b`, `-q 1 -s 4`):
+
+- 6 drops in decode, past the 4-slot limit → 0 refused connections, every
+  follow-up served by FLM, `Generation Cancelled!` each time.
+- **FLM frees the NPU at the next chunk boundary, not instantly.** Decode:
+  ~60 ms after the disconnect. Prefill: up to a whole 4096-token prefill chunk —
+  **6.2 s** measured on a ~8.5k-token prompt (`Prefill Cancelled!` only at the
+  chunk 2/3 boundary). The voice-assistant README's "< 0.3 ms" is the client's
+  `close()` time, not the NPU's.
+- So a naive drop sends the *next* request into FLM's own queue ("NPU busy,
+  request queued (1/1)") — 7 of 7 times in testing — breaking §4.
+
+**Fix: hold the call gate until the NPU is free.** When `stream_chat` ends
+before the stream completes (closed by the caller, or failed), it keeps the gate
+and polls **`/api/npu/status`** (`npu_available`, flips exactly at FLM's
+`NPU Lock Released`, ~4 ms per poll, answered while busy) every 50 ms, for up
+to 30 s. Servers without the endpoint (Ollama → 404) release at once. Measured
+with a second request already waiting on the gate: gate held ~107 ms per abort,
+**0 requests queued in FLM** across 6 aborts.
+
+**Where streams are dropped:**
+
+- **Text cancel** (`chat.py`): on the first event after `cancel_requested`, the
+  runner `break`s and its `finally` closes the agent generator. On FLM before
+  v1.0.12 it drains as before.
+- **Voice barge-in** (`voice/llm_bridge.py`): pipecat cancels the LLM's process
+  task on every interruption. Previously the agent generator was advanced with
+  one `to_thread` per event, so a barge-in left it mid-`next()` on a worker,
+  `close()` failed ("generator already executing"), and the stream was dropped
+  whenever garbage collection got to it, on unfixed FLM leaking a slot each time.
+  Now `_EventPump` owns the generator on one worker thread for its whole life
+  and closes it there. After a barge-in it drops (FLM ≥ v1.0.12) or silently
+  drains (older FLM) the rest of the run.
+
+Cancel latency is "the next event": ~60 ms in decode, but a cancel during
+prefill waits for the first token, because no event arrives before it. On
+older FLM, draining still finishes the *whole* agent run, including any further
+model turns.
+
+**On every FLM upgrade:** the slot fix is upstream, so nothing to rebuild.
+v1.0.12 fixed only the leak, not the timing: re-check that FLM still frees the
+NPU at the next chunk boundary and that `/api/npu/status` still tracks it. If
+`auto` ever picks the wrong strategy, `FLM_ABORT_ON_CANCEL` overrides it.
 
 ---
 
@@ -455,3 +527,50 @@ utility models** — the NPU's advantage is capacity, not speed.
 - `tests/test_llm_runtime.py` — host-based fallback rule, plus extraction tests
   for paired/unterminated think blocks, harmony channels (including the
   constrained form) and answerless-reply recovery.
+
+---
+
+## 10. Upgrade retest — FLM v1.0.10 (2026-10-24)
+
+FLM went from v1.0.5 to v1.0.10 (`dpkg` package `fastflowlm`). Verdict: **the
+app works unchanged; no code changes were needed.**
+
+**Install / runtime**
+- `flm validate` passes (amdxdna 0.7, NPU FW 1.1.2.64, memlock `infinity`).
+- `flm check` passes for both installed models (`qwen3.5:4b`, `gpt-oss:20b`) —
+  the upgrade did not force a re-pull.
+- Every flag `run.sh` passes (`--port`, `-q`, `-s`) is still accepted.
+
+**Wire contract** — re-run through the app's own `llm_stream.stream_chat` and
+the real `search_kb` schema against `qwen3.5:4b`; 11/11 checks passed:
+
+| check | result |
+|---|---|
+| SSE framing, `[DONE]` terminator | ✅ |
+| `think: false` → clean `content`, no think tags | ✅ |
+| `think: true` → reasoning in `reasoning_content`, before content | ✅ |
+| `tools` → structured `tool_calls`, `finish_reason: tool_calls`, parseable args | ✅ |
+| content before a tool call is whitespace-only | ✅ |
+| full tool round-trip → answer, `finish_reason: stop` | ✅ |
+| `max_tokens` honoured → `finish_reason: length` | ✅ |
+| ~2500-token prompt streams without wedging (§3a) | ✅ |
+| `/api/chat` sync (memory compaction) | ✅ |
+
+The test suite (125 tests) also passes.
+
+**Unchanged behaviour (still relied on / still mitigated)**
+- `/api/chat` still silently drops `tools` (§3b) — the agent must stay on `/v1`.
+- Reasoning spirals still happen with `think: true` (§3e): "Is 91 prime?" spent
+  79 s / ~1270 tokens reasoning. `TOOL_TURN_MAX_TOKENS` still covers this.
+- Streams carry no `usage` object on the wire; FLM logs it to the journal
+  instead (`Usage: {...}` with `prefill_speed_tps` / `decoding_speed_tps`).
+  Nothing in the app reads `usage`.
+
+**Not re-tested:** `reasoning_effort` (§3c, §8 dead ends), `think: false` on
+`/api/chat`, and `gpt-oss:20b`'s harmony output (§3f).
+
+**Performance — inconclusive.** Decode measured ~12.5 tok/s (`/api/chat`
+telemetry, ~340-token generations) vs 18.1 tok/s in §8, but the laptop was on
+battery, in the `power-saver` profile, under a parallel C++ build (load avg
+17). Re-measure on AC, balanced/performance profile, idle machine before
+concluding v1.0.10 regressed. Prefill on a ~2500-token prompt was 504 tok/s.

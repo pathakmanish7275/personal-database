@@ -54,6 +54,13 @@ class Config(BaseModel):
     # because 2b stops using tools when thinking is fully off).
     # Explicitly set LLM_THINKING=true|false to override.
     llm_thinking: Optional[bool] = Field(default=None)
+    # Cancel a generation by dropping its stream (frees the NPU at once) rather
+    # than draining it to the end. Unset/"auto" → on iff the installed FLM is
+    # v1.0.12+ (or a `+slotfix` rebuild); older FLM leaks a connection slot
+    # per dropped stream. See llm_stream.can_abort.
+    flm_abort_on_cancel: Optional[bool] = Field(
+        default_factory=lambda: _opt_bool(os.getenv("FLM_ABORT_ON_CANCEL", "auto"))
+    )
 
     # ── agent loop ─────────────────────────────────────────────────────────
     # How many times the model may call search_kb in one turn before we make it

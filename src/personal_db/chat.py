@@ -17,6 +17,7 @@ from . import memory as memory_agent
 from . import sessions as sess_store
 from .agent import AgentRunner
 from .config import config
+from .llm_stream import can_abort
 from .retrieve import RetrievedChunk, hybrid_retrieve
 from .stores import Stores, configure_llama_index
 
@@ -333,10 +334,15 @@ async def run_generation(job: jobs_mod.GenJob, stores: Stores) -> None:
             if ev is None:
                 break
             if job.cancel_requested and not cancelled:
-                # Stop emitting/persisting but keep draining, so the model
-                # server finishes its generation cleanly.
                 cancelled = True
                 full_text_parts.clear()
+                if can_abort(config.llm_host):
+                    # Drop the stream: the finally below closes it, and
+                    # stream_chat holds the call gate until the NPU is free.
+                    log.info("job %s cancelled mid-turn; aborting", job.session_id)
+                    break
+                # FLM before v1.0.12 leaks a connection slot per dropped stream, so stop
+                # emitting/persisting but drain it to the end instead.
                 log.info("job %s cancelled mid-turn; draining", job.session_id)
             if cancelled:
                 continue

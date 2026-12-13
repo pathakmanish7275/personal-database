@@ -23,6 +23,9 @@ import time
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Awaitable, Callable
 
+from .config import config
+from .llm_stream import can_abort
+
 log = logging.getLogger(__name__)
 
 # Process-wide lock: at most one runner doing real work (LLM calls, retrieval,
@@ -57,9 +60,10 @@ class GenJob:
     # Set whenever events is appended or done flips True. Subscribers wait on this.
     pulse: asyncio.Event = field(default_factory=asyncio.Event)
     # Cooperative cancel: set by cancel()/shutdown. While `streaming` is True
-    # (an LLM stream is open) we must NOT hard-cancel — dropping the stream
-    # mid-generation can crash the FLM/NPU server. The runner drains the
-    # stream instead and exits when it sees the flag.
+    # (an LLM stream is open) we must NOT hard-cancel — the stream would be
+    # dropped by whichever thread last held it, at GC's convenience. The runner
+    # sees the flag and either drops the stream itself (FLM ≥ v1.0.12) or
+    # drains it to the end (older FLM leaks a connection slot per drop).
     cancel_requested: bool = False
     streaming: bool = False
 
@@ -157,8 +161,8 @@ async def cancel(session_id: str) -> bool:
 
     Before the LLM stream opens (`streaming=False`) we hard-cancel the task —
     nothing is mid-generation on the NPU yet. Once streaming, cancel is
-    cooperative: the runner stops emitting tokens and drains the stream to
-    completion, because aborting the HTTP stream can crash the FLM server."""
+    cooperative: the runner stops emitting tokens and either drops the stream
+    or, on FLM before v1.0.12, drains it to completion (see llm_stream.can_abort)."""
     job = _jobs.get(session_id)
     if not job or job.done or job.task is None:
         return False
@@ -166,10 +170,12 @@ async def cancel(session_id: str) -> bool:
     job.cancel_requested = True
     if job.streaming:
         if first_cancel:
-            await emit(
-                job,
-                {"type": "status", "data": {"phase": "cancelled", "text": "cancelled — waiting for the model to finish safely"}},
+            text = (
+                "cancelled"
+                if can_abort(config.llm_host)
+                else "cancelled — waiting for the model to finish safely"
             )
+            await emit(job, {"type": "status", "data": {"phase": "cancelled", "text": text}})
         # Do not await the task: draining may take up to a minute.
         return True
     job.task.cancel()

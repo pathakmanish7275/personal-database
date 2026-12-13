@@ -7,7 +7,8 @@ phrase the query, whether to search again, or whether to answer directly
 clarifying question needs no special path any more — it is simply the model
 answering without calling the tool.
 
-Streaming contract, measured against FLM v1.0.5 (see llm_stream):
+Streaming contract, measured against FLM v1.0.5 and re-verified on v1.0.10
+(see llm_stream):
 
 * reasoning arrives in its own delta field and never enters `content`
 * reasoning deltas always precede content and tool-call deltas

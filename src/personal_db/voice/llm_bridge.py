@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 
 from pipecat.frames.frames import (
     Frame,
@@ -45,6 +46,7 @@ from .. import memory as memory_agent
 from .. import sessions as sess_store
 from ..agent import AgentRunner
 from ..config import config
+from ..llm_stream import can_abort
 from ..retrieve import hybrid_retrieve
 from ..stores import Stores
 from . import events as vevents
@@ -168,21 +170,20 @@ class PersonalDBLLMService(LLMService):
             answer_max_tokens=config.voice_answer_max_tokens or None,
         )
 
-        events = runner.run(messages)
         spoken: list[str] = []
         cites: list[dict] = []
-
-        def _next():
-            try:
-                return next(events)
-            except StopIteration:
-                return None
+        queue: asyncio.Queue = asyncio.Queue()
+        stop = threading.Event()
+        pump = _EventPump(runner.run(messages), queue, stop, abort=can_abort(config.llm_host))
+        asyncio.get_running_loop().run_in_executor(None, pump.run)
 
         try:
             while True:
-                ev = await asyncio.to_thread(_next)
+                ev = await queue.get()
                 if ev is None:
                     break
+                if isinstance(ev, BaseException):
+                    raise ev
                 if ev.kind == "token":
                     if not spoken:
                         vevents.publish(self._session_id, "speaking")
@@ -207,10 +208,10 @@ class PersonalDBLLMService(LLMService):
                         ],
                     )
         finally:
-            try:
-                await asyncio.to_thread(events.close)
-            except Exception:  # noqa: BLE001
-                log.debug("closing voice agent stream failed", exc_info=True)
+            # Barge-in cancels this task mid-await. Tell the pump and return at
+            # once: the caller is already speaking, and the next turn waits on
+            # the NPU call gate until the pump has let go of the model server.
+            stop.set()
 
         text = "".join(spoken).strip()
         if text:
@@ -230,3 +231,50 @@ class PersonalDBLLMService(LLMService):
             await asyncio.to_thread(
                 sess_store.rename_session, self._session_id, user_text[:60]
             )
+
+
+class _EventPump:
+    """Advances the agent generator on one worker thread and hands events to
+    the event loop.
+
+    One thread owns the generator for its whole life, so it is also closed
+    there. Advancing it per event with `to_thread` let a barge-in leave the
+    generator mid-`next()` on a worker, where `close()` fails ("generator
+    already executing") — the stream was then dropped by garbage collection,
+    on an unknown thread, holding the NPU call gate until it happened.
+
+    Once `stop` is set nothing more is delivered: on FLM ≥ v1.0.12 the
+    stream is dropped (stream_chat then holds the gate until the NPU is free),
+    on older FLM the rest of the run is drained silently instead."""
+
+    def __init__(self, events, queue: asyncio.Queue, stop: threading.Event, *, abort: bool):
+        self._events = events
+        self._queue = queue
+        self._stop = stop
+        self._abort = abort
+        self._loop = asyncio.get_running_loop()
+
+    def _deliver(self, item) -> None:
+        if self._stop.is_set():
+            return
+        try:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+        except RuntimeError:
+            pass  # the call ended and its loop is gone; nobody is listening
+
+    def run(self) -> None:
+        try:
+            for ev in self._events:
+                if self._stop.is_set():
+                    if self._abort:
+                        break
+                    continue
+                self._deliver(ev)
+        except Exception as e:  # noqa: BLE001 — re-raised on the loop side
+            self._deliver(e)
+        finally:
+            try:
+                self._events.close()
+            except Exception:  # noqa: BLE001
+                log.debug("closing voice agent stream failed", exc_info=True)
+            self._deliver(None)
