@@ -101,7 +101,7 @@ def test_resolve_chunks_relations_for_query(graph):
     ]
     graph.populate_document(_doc(name="overview.md"), chunks)
 
-    resolved = graph.resolve_query_entities(["helix"])
+    resolved = graph.resolve_query_entities(["acme"])
     assert any(r["label"] == "Acme" for r in resolved)
 
     keys = [r["key"] for r in resolved]
