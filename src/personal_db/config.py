@@ -135,6 +135,11 @@ class Config(BaseModel):
     qdrant_path: Path = Field(default_factory=lambda: _path("QDRANT_PATH", "./data/qdrant"))
     kuzu_path: Path = Field(default_factory=lambda: _path("KUZU_PATH", "./data/kuzu/personal.db"))
     raw_dir: Path = Field(default_factory=lambda: _path("RAW_DIR", "./data/raw"))
+    user_profile_path: Path = Field(
+        default_factory=lambda: _path(
+            "USER_PROFILE_PATH", str(Path(os.getenv("DATA_DIR", "./data")) / "personal_profile.md")
+        )
+    )
 
     top_k_vector: int = Field(default_factory=lambda: int(os.getenv("TOP_K_VECTOR", "6")))
     min_similarity_score: float = Field(default_factory=lambda: float(os.getenv("MIN_SIMILARITY_SCORE", "0.45")))

@@ -25,13 +25,12 @@ TOOL_SCHEMAS: list[dict] = [
             "name": SEARCH_KB,
             "description": (
                 "Search the user's personal knowledge base — their notes, journals, "
-                "PDFs and books — and return matching passages. Call this whenever the "
-                "question refers to the user's own documents, notes, projects or "
-                "history, AND whenever it asks about the user themselves: who they "
-                "are, what they work on, what they have built or decided, their "
-                "background. You do not know the user; everything you can say about "
-                "them has to come from this tool. Do not answer such questions from "
-                "general knowledge or from what the system prompt implies."
+                "PDFs and books — and return matching passages. Call this when the "
+                "question needs details from the user's own documents, notes, "
+                "projects or history beyond the local user profile and conversation, "
+                "or needs supporting evidence or current project status. Basic "
+                "identity and background already supplied in the profile or "
+                "conversation can be answered directly."
             ),
             "parameters": {
                 "type": "object",

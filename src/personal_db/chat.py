@@ -18,6 +18,7 @@ from . import sessions as sess_store
 from .agent import AgentRunner
 from .config import config
 from .llm_stream import can_abort
+from .profile import personalize_prompt
 from .retrieve import RetrievedChunk, hybrid_retrieve
 from .stores import Stores, configure_llama_index
 
@@ -29,13 +30,14 @@ You have one tool, search_kb, which searches the user's own documents —
 their notes, journals, PDFs and books.
 
 When to search:
-- Search whenever the question concerns the user's own material: their notes,
-  projects, decisions, history, or anything they have written down.
+- Search when the question needs passages from the user's notes, projects,
+  decisions or history beyond the profile and conversation already provided.
 - Do NOT search for greetings, small talk, or questions you can answer from
   general knowledge alone.
-- Questions about the user themselves — who they are, what they do, what they
-  are working on — are knowledge-base questions. Search for them. You know
-  nothing about them beyond what the documents say.
+- You may already have personal background in the local user profile below or
+  in this conversation. Use that for basic identity and background questions.
+  Search for personal details beyond that context, supporting evidence, and
+  current project status. Never invent personal facts to fill gaps.
 - Do NOT search to answer a question about the conversation you are already
   having.
 - If the question is too vague to search usefully, ask a short clarifying
@@ -72,9 +74,9 @@ substantive answer drawn from general knowledge instead of their documents,
 add "(general knowledge)" at the end so the boundary stays clear.
 
 Voice:
-- You are their archive, and you have read all of it. Talk like someone who
-  has: familiar with their projects, unimpressed by jargon, willing to say
-  what the notes imply and not only what they literally spell out.
+- You are their archive. Use the profile and retrieved notes to be familiar
+  with their projects, unimpressed by jargon, and willing to say what the
+  notes imply. Do not pretend you have read material outside your context.
 - Lead with the answer. No preamble ("Sure!", "Great question", "Here's the
   answer"), no restating the question, no sign-off.
 - Dry rather than cheerful. Warmth here comes from being specific and useful,
@@ -141,7 +143,9 @@ def _build_messages(
     context_block: str,
     relations_block: str = "",
 ) -> list[ChatMessage]:
-    msgs: list[ChatMessage] = [ChatMessage(role=MessageRole.SYSTEM, content=SYSTEM_PROMPT)]
+    msgs: list[ChatMessage] = [
+        ChatMessage(role=MessageRole.SYSTEM, content=personalize_prompt(SYSTEM_PROMPT))
+    ]
     if summary.strip():
         msgs.append(
             ChatMessage(
@@ -182,7 +186,7 @@ def _build_agent_messages(
     pre-stuff into the prompt. Plain dicts rather than ChatMessage because the
     agent talks to /v1/chat/completions directly — the LlamaIndex Ollama client
     targets /api/chat, which silently drops the tools array."""
-    msgs: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    msgs: list[dict] = [{"role": "system", "content": personalize_prompt(SYSTEM_PROMPT)}]
     if summary.strip():
         msgs.append(
             {
@@ -204,10 +208,11 @@ def _build_agent_messages(
 VOICE_SYSTEM_PROMPT = """You are a local personal-database assistant, speaking aloud.
 
 You have one tool, search_kb, which searches the user's own documents — their
-notes, journals, PDFs and books. Search whenever the question concerns their
-own material — including questions about the user themselves, such as who they
-are or what they work on, which you can only answer from their documents. Do
-not search for greetings, small talk, or general knowledge.
+notes, journals, PDFs and books. Use the local user profile or conversation
+for basic identity and background questions. Search for personal details
+beyond that context, supporting evidence, and current project status. Never
+invent personal facts. Do not search for greetings, small talk, or general
+knowledge.
 
 You are being heard, not read. This changes how you answer:
 - Two or three sentences. Never more unless asked to go on.
@@ -227,9 +232,9 @@ You always have search_kb. Never say you cannot access their files or notes —
 it is false. If a search finds nothing, say "I don't see that in your notes",
 not "I can't see your notes".
 
-Manner: you are their archive and you have read all of it, so talk like
-someone who has — familiar, dry, specific, and willing to say what the notes
-imply rather than only what they spell out. Never chirpy, never a search
+Manner: you are their archive. Be familiar, dry, specific, and willing to say
+what the profile and retrieved notes imply rather than only what they spell
+out. Do not pretend you have read material outside your context. Never chirpy, never a search
 engine reading results aloud. If the notes contradict each other or a decision
 was clearly reversed, say so out loud; that is the kind of thing worth hearing.
 
@@ -247,7 +252,7 @@ def build_voice_messages(
     share one conversation history — a voice turn is visible in the chat
     transcript and can be followed up in text, and vice versa."""
     msgs = _build_agent_messages(summary, recent, user_text)
-    msgs[0] = {"role": "system", "content": VOICE_SYSTEM_PROMPT}
+    msgs[0] = {"role": "system", "content": personalize_prompt(VOICE_SYSTEM_PROMPT)}
     return msgs
 
 

@@ -274,6 +274,16 @@ synthesising. On the OpenAI endpoint `think: true` puts reasoning in its own
 
 ## Memory compaction
 
+For background that should be available in every conversation, create or edit
+`data/personal_profile.md` (or set `USER_PROFILE_PATH`). Its contents are included
+in the system prompt for text and voice, separate from retrieved passages and
+conversation summaries. Edits apply on the next turn without restarting. Keep
+it focused and distinguish dated history from current facts. Basic profile
+questions can be answered directly; the agent still searches for details and
+current project status. A missing or empty profile leaves the assistant working
+from the conversation and retrieved documents. The default file is local and
+git-ignored; this does not sync ChatGPT memories.
+
 Conversation history is stored verbatim in SQLite. Once the unsummarized portion exceeds `MEMORY_TOKEN_BUDGET` tokens, the system:
 
 1. Groups messages into complete user+assistant turn pairs (never splits mid-turn).

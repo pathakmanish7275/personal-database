@@ -31,6 +31,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from .. import sessions as sess_store
 from ..chat import VOICE_SYSTEM_PROMPT
 from ..config import config
+from ..profile import personalize_prompt
 from ..stores import Stores, configure_llama_index
 from . import events as vevents
 from .llm_bridge import PersonalDBLLMService
@@ -139,7 +140,9 @@ async def run_voice_bot(websocket, *, stores: Stores, session_id: str) -> None:
 
     # No `tools` on the context: tool calling happens *inside* the agent, one
     # layer down. Pipecat only needs to carry the conversation.
-    context = LLMContext(messages=[{"role": "system", "content": VOICE_SYSTEM_PROMPT}])
+    context = LLMContext(messages=[
+        {"role": "system", "content": personalize_prompt(VOICE_SYSTEM_PROMPT)}
+    ])
     # No `vad_analyzer` here on purpose: the aggregator would build a second,
     # independent VADController over the same audio, doubling Silero's cost and
     # letting two controllers disagree about turn boundaries. Its turn
