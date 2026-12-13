@@ -27,8 +27,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.transports.base_transport import TransportParams
-from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from .. import sessions as sess_store
 from ..chat import VOICE_SYSTEM_PROMPT
@@ -37,6 +35,7 @@ from ..stores import Stores, configure_llama_index
 from . import events as vevents
 from .llm_bridge import PersonalDBLLMService
 from .services import create_stt, create_tts
+from .wire import READY, VoiceSocketTransport
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +87,14 @@ async def say_text(session_id: str, text: str) -> bool:
     return True
 
 
-async def run_voice_bot(webrtc_connection, *, stores: Stores, session_id: str) -> None:
+async def end_call(session_id: str) -> None:
+    """Shut a running call down cleanly, closing its socket."""
+    task = _live_tasks.get(session_id)
+    if task is not None:
+        await task.cancel()
+
+
+async def run_voice_bot(websocket, *, stores: Stores, session_id: str) -> None:
     """Drive one voice call for one chat session."""
     # Retrieval runs through LlamaIndex, whose global Settings must be pointed
     # at the local Ollama embedder first. The text path does this at the top of
@@ -99,14 +105,7 @@ async def run_voice_bot(webrtc_connection, *, stores: Stores, session_id: str) -
     # worth doing explicitly rather than relying on the text path having run.
     configure_llama_index()
 
-    transport = SmallWebRTCTransport(
-        webrtc_connection=webrtc_connection,
-        params=TransportParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            audio_out_sample_rate=24000,
-        ),
-    )
+    transport = VoiceSocketTransport(websocket)
 
     # VAD must run as its own processor placed BEFORE the STT service.
     #
@@ -171,6 +170,7 @@ async def run_voice_bot(webrtc_connection, *, stores: Stores, session_id: str) -
     @transport.event_handler("on_client_connected")
     async def _on_connected(_transport, _client):
         log.info("voice client connected (session=%s)", session_id)
+        await websocket.send_text(READY)
         vevents.publish(session_id, "connected")
         greeting = await asyncio.to_thread(_greeting_for, session_id)
         if greeting:

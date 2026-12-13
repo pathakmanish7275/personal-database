@@ -63,7 +63,7 @@
         const node = ctx.createAnalyser();
         node.fftSize = 512;
         node.smoothingTimeConstant = 0.6;
-        src.connect(node);            // analyser only — playback stays with <audio>
+        src.connect(node);            // analyser only; playback is wired elsewhere
         this.analysers.push({ node, buf: new Uint8Array(node.frequencyBinCount), when });
       } catch (e) {
         // An orb that cannot read audio still shows state; never break the call.
@@ -202,7 +202,7 @@
       // "Working" and "talking" are states the caller cannot verify by ear the
       // way they can verify their own voice, and both were rendering as a dead
       // circle: during a tool call the mic analyser is deliberately inactive,
-      // and a remote WebRTC stream does not always expose levels to Web Audio.
+      // and the reply stream does not always expose levels to Web Audio.
       // Motion is synthesised for those two, and never for listening/hearing —
       // there, stillness is the true signal that the mic is not reaching us.
       const talking = this.state === 'speaking';

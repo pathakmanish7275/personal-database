@@ -148,7 +148,6 @@
           <button type="submit" class="send-btn">Send</button>
         </div>
       </form>
-      <audio id="botAudio" autoplay></audio>
 
       <script src="/static/voice-orb.js?v={{ asset_v() }}"></script>
       <script>
@@ -429,12 +428,15 @@
             const textBtn   = document.getElementById('textBtn');
             const transcript= document.getElementById('voiceTranscript');
             const vtBody    = document.getElementById('vtBody');
-            const botAudio  = document.getElementById('botAudio');
             if (!voiceBtn) return;
 
-            let pc = null, micStream = null, pollTimer = null, pingTimer = null;
+            let link = null, micStream = null, pollTimer = null;
+            let micCtx = null, outCtx = null;
             let stateES = null, connecting = false, muted = false, orb = null;
             let stallTimer = null;
+            // Waiting to call again after the audio link was lost.
+            let redialTimer = null, redials = 0;
+            const MAX_REDIALS = 4;
             // How many messages are already on screen.
             //
             // This used to be a counter initialised once here and advanced
@@ -502,6 +504,23 @@
               renderSources([]);
               if (orb) orb.setState('error');
               disconnect({ keepMessage: true });
+            }
+
+            // Losing the link is not the caller hanging up: a fresh call on the
+            // same session carries on where this one stopped.
+            function redial() {
+              if (redials >= MAX_REDIALS) {
+                redials = 0;
+                fail('Connection lost', 'could not reconnect. End and try again.');
+                return;
+              }
+              redials += 1;
+              disconnect({ keepMessage: true, redialing: true });
+              stateText.textContent = 'Connection lost — reconnecting…';
+              redialTimer = setTimeout(() => {
+                redialTimer = null;
+                connect({ resume: true }).catch(err => fail('Could not reconnect', err));
+              }, 500 * redials);
             }
 
             function renderState(ev) {
@@ -623,11 +642,14 @@
               muteLabel.textContent = muted ? 'Unmute' : 'Mute';
             }
 
-            async function connect() {
-              if (connecting || pc) return;          // one call at a time
+            async function connect(opts) {
+              const resume = !!(opts && opts.resume);
+              if (connecting || link) return;        // one call at a time
+              if (redialTimer) { clearTimeout(redialTimer); redialTimer = null; }
+              if (!resume) redials = 0;
               connecting = true;
               voiceBtn.disabled = true;
-              vtBody.innerHTML = '';
+              if (!resume) vtBody.innerHTML = '';
               showVoice(true);
               stateText.textContent = 'Requesting microphone…';
               heardEl.textContent = '';
@@ -650,58 +672,66 @@
               orb.addStream(micStream, (s) => s !== 'speaking');
               orb.start();
 
-              pc = new RTCPeerConnection();
-              micStream.getAudioTracks().forEach(tr => pc.addTrack(tr, micStream));
-              pc.ontrack = (e) => {
-                botAudio.srcObject = e.streams[0];
-                if (orb) orb.addStream(e.streams[0], (s) => s === 'speaking');
-              };
-              const dc = pc.createDataChannel('chat');
-              dc.onopen = () => { pingTimer = setInterval(() => { try { dc.send('ping'); } catch (_) {} }, 1000); };
-
+              // The audio travels over a WebSocket to this app, the same kind of
+              // connection that loaded the page, so a call needs no network.
+              // WebRTC did: in airplane mode Chrome has no interface to run it on.
               stateText.textContent = 'Connecting…';
+              let mic, speaker;
               try {
-                await pc.setLocalDescription(await pc.createOffer());
-                await new Promise(resolve => {
-                  if (pc.iceGatheringState === 'complete') return resolve();
-                  pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && resolve();
-                  setTimeout(resolve, 2000);
-                });
+                micCtx = new AudioContext();
+                outCtx = new AudioContext({ sampleRate: 24000 });
+                const worklet = "/static/voice-worklet.js?v={{ asset_v() }}";
+                await Promise.all([micCtx.audioWorklet.addModule(worklet),
+                                   outCtx.audioWorklet.addModule(worklet)]);
+                if (!connecting) return;             // ended while loading
+                mic = new AudioWorkletNode(micCtx, 'mic-capture', { numberOfOutputs: 0 });
+                micCtx.createMediaStreamSource(micStream).connect(mic);
+                speaker = new AudioWorkletNode(outCtx, 'speech-player',
+                  { numberOfInputs: 0, outputChannelCount: [1] });
+                speaker.connect(outCtx.destination);
+                const tap = outCtx.createMediaStreamDestination();
+                speaker.connect(tap);
+                orb.addStream(tap.stream, (s) => s === 'speaking');
               } catch (err) {
-                fail('Could not negotiate the connection', err);
+                // Mid-redial this is usually the app not being back yet.
+                if (resume) redial(); else fail('Could not start audio', err);
                 return;
               }
 
-              let answer;
-              try {
-                const resp = await fetch('/voice/offer', {
-                  method: 'POST', headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type, session_id: SID })
-                });
-                if (!resp.ok) throw new Error(await resp.text());
-                answer = await resp.json();
-              } catch (err) {
-                stateText.textContent = 'Could not start the call: ' + err.message;
-                disconnect();
-                return;
-              }
-              await pc.setRemoteDescription(answer);
-              pc.onconnectionstatechange = () => {
-                if (pc.connectionState === 'connected' && stallTimer) {
-                  clearTimeout(stallTimer); stallTimer = null;
+              const ws = new WebSocket(
+                `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/voice/${SID}/call`);
+              ws.binaryType = 'arraybuffer';
+              link = ws;
+              let ready = false;
+              ws.onmessage = (e) => {
+                if (link !== ws) return;
+                if (typeof e.data !== 'string') { speaker.port.postMessage(e.data, [e.data]); return; }
+                const msg = JSON.parse(e.data);
+                if (msg.type === 'clear') speaker.port.postMessage('clear');
+                if (msg.type === 'ready') {
+                  ready = true;
+                  redials = 0;
+                  if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+                  stateText.textContent = LABELS.connected;
+                  ws.send(JSON.stringify({ type: 'start', sampleRate: micCtx.sampleRate }));
                 }
-                if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) disconnect();
+              };
+              mic.port.onmessage = (e) => {
+                if (ready && ws.readyState === WebSocket.OPEN) ws.send(e.data);
+              };
+              ws.onclose = (e) => {
+                if (link !== ws) return;             // we hung up ourselves
+                // 1000: the app ended the call, e.g. it was opened in another tab.
+                if (e.code === 1000) disconnect(); else redial();
               };
 
-              // If ICE never completes, the server gives up after 60s and the
-              // screen would sit on "Connecting…" the whole time, looking
-              // identical to a call that is simply slow to start. Say so early
-              // enough to be worth acting on.
+              // The first call loads the speech models, so allow for that before
+              // saying anything is wrong.
               if (stallTimer) clearTimeout(stallTimer);
               stallTimer = setTimeout(() => {
-                if (pc && pc.connectionState !== 'connected') {
+                if (link === ws && !ready) {
                   stateText.textContent =
-                    'Still connecting — the audio link has not come up. End and try again.';
+                    'Still connecting — the app has not answered. End and try again.';
                 }
               }, 12000);
 
@@ -719,13 +749,16 @@
             function disconnect(opts) {
               const keepMessage = !!(opts && opts.keepMessage);
               connecting = false;
+              if (!(opts && opts.redialing)) redials = 0;
+              if (redialTimer) { clearTimeout(redialTimer); redialTimer = null; }
               if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
-              if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
               if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
               if (stateES)   { try { stateES.close(); } catch (_) {} stateES = null; }
               if (orb)       { orb.stop(); orb = null; }
               if (micStream) { micStream.getTracks().forEach(tr => tr.stop()); micStream = null; }
-              if (pc) { try { pc.close(); } catch (_) {} pc = null; }
+              if (link) { const ws = link; link = null; try { ws.close(); } catch (_) {} }
+              if (micCtx) { micCtx.close().catch(() => {}); micCtx = null; }
+              if (outCtx) { outCtx.close().catch(() => {}); outCtx = null; }
               markOnCall(false);
               voiceBtn.disabled = false;
               setPending(null);
@@ -734,13 +767,13 @@
             }
 
             window.addEventListener('unhandledrejection', (ev) => {
-              if (connecting || pc) fail('Call failed', ev.reason);
+              if (connecting || link) fail('Call failed', ev.reason);
             });
 
             // The submit handler above runs in this same closure's parent, so
             // the call state is published rather than reached for directly.
             window.__pdbVoice = {
-              onCall: () => !!pc,
+              onCall: () => !!link,
               // Deliberately not an optimistic echo: the turn is persisted
               // server-side and polled back like a spoken one, so painting it
               // here too rendered every typed message twice. Just poll sooner.
@@ -749,7 +782,7 @@
 
             voiceBtn.addEventListener('click', () => {
               // Already talking? This is just a view switch back to the call.
-              if (pc) { showVoice(true); return; }
+              if (link) { showVoice(true); return; }
               connect().catch(err => fail('Could not start the call', err));
             });
             chatBtn.addEventListener('click', () => showVoice(false));
@@ -764,7 +797,7 @@
               textBtn.setAttribute('aria-label', open ? 'Hide transcript' : 'Show transcript');
               textLabel.textContent = open ? 'Hide text' : 'Show text';
             });
-            window.addEventListener('beforeunload', () => { if (pc) disconnect(); });
+            window.addEventListener('beforeunload', () => { if (link) disconnect(); });
           })();
 
         })();

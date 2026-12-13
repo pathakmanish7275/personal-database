@@ -1,8 +1,8 @@
 """Voice routes, mounted into the main app so there is one service and one UI.
 
-`POST /voice/offer` is WebRTC signalling; the browser's call button talks to
-the same origin as the chat page. The session id travels with the offer, so a
-call continues whichever conversation is open on screen.
+`WS /voice/{session_id}/call` carries the audio of one call; the browser's call
+button talks to the same origin as the chat page. The session id is in the path,
+so a call continues whichever conversation is open on screen.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import json
 import logging
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse
 
 from ..config import config
@@ -22,54 +22,28 @@ log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/voice", tags=["voice"])
 
-_handler = None
-# Keyed by session, not a bare set: a page reload or a second Call press sends
-# a fresh offer, and without tearing the previous bot down both pipelines stay
+# Keyed by session, not a bare set: a page reload or a second Call press opens
+# a fresh call, and without tearing the previous bot down both pipelines stay
 # subscribed to the same audio. Observed live — two aggregators, every utterance
 # transcribed twice, and two agent turns racing for the NPU.
 _bots: dict[str, asyncio.Task] = {}
-# The WebRTC connection behind each bot. Cancelling the pipeline task does not
-# close it, and a connection left in the "connecting" state runs its own
-# 60-second timer before giving up — which logs "Timeout establishing the
-# connection to the remote peer" long after the caller has already retried and
-# is happily talking on a second call. Observed exactly that: an abandoned
-# attempt warned 15 seconds *after* a successful exchange on its replacement.
-_conns: dict[str, object] = {}
 
 
 async def _retire_existing_bot(session_id: str) -> None:
-    conn = _conns.pop(session_id, None)
     task = _bots.pop(session_id, None)
-
-    if conn is not None:
-        # Closing cancels the connecting-state timeout, so a superseded attempt
-        # dies now and quietly rather than in a minute and loudly.
-        try:
-            await conn.disconnect()
-        except Exception:  # noqa: BLE001 — never block a new call on old cleanup
-            log.debug("could not close the previous connection", exc_info=True)
-
     if task is None or task.done():
         return
+    from .bot import end_call
+
     log.info("replacing the running voice bot for session %s", session_id)
-    task.cancel()
     try:
-        await task
-    except (asyncio.CancelledError, Exception):  # noqa: BLE001
-        pass
-
-
-def _get_handler():
-    """Built lazily: importing pipecat's transport is slow and only needed if
-    someone actually places a call."""
-    global _handler
-    if _handler is None:
-        from pipecat.transports.smallwebrtc.request_handler import (
-            SmallWebRTCRequestHandler,
-        )
-
-        _handler = SmallWebRTCRequestHandler()
-    return _handler
+        await end_call(session_id)
+        await asyncio.wait({task}, timeout=5)
+    except Exception:  # noqa: BLE001 — never block a new call on old cleanup
+        log.debug("could not end the previous call cleanly", exc_info=True)
+    if not task.done():
+        task.cancel()
+        await asyncio.wait({task}, timeout=5)
 
 
 @router.get("/status")
@@ -146,21 +120,20 @@ async def voice_say(session_id: str, request: Request):
     return {"ok": True}
 
 
-@router.post("/offer")
-async def voice_offer(request: Request):
-    """WebRTC offer/answer. Body carries the offer plus `session_id`."""
-    if not config.voice_enabled:
-        raise HTTPException(503, "voice is disabled")
-
-    body = await request.json()
-    session_id = (body.get("session_id") or "").strip()
-    if not session_id:
-        raise HTTPException(400, "session_id is required")
-
-    from pipecat.transports.smallwebrtc.request_handler import SmallWebRTCRequest
-
+@router.websocket("/{session_id}/call")
+async def voice_call(websocket: WebSocket, session_id: str):
+    """One voice call, for as long as the socket stays open. See `wire`."""
     # Imported here, not at module scope: pulls in torch/silero and would make
     # every app start pay for it even when voice is never used.
+    from .wire import same_origin
+
+    if not config.voice_enabled or not same_origin(
+        websocket.headers.get("origin"), websocket.headers.get("host")
+    ):
+        await websocket.close(code=1008)  # before accept: refused with a 403
+        return
+    await websocket.accept()
+
     from ..web.app import get_stores
     from .bot import run_voice_bot
 
@@ -170,34 +143,12 @@ async def voice_offer(request: Request):
     # another, so a reload or a second Call press replaces rather than doubles.
     await _retire_existing_bot(session_id)
 
-    async def _on_connection(connection):
-        task = asyncio.create_task(
-            run_voice_bot(connection, stores=stores, session_id=session_id)
-        )
-        _bots[session_id] = task
-        _conns[session_id] = connection
-
-        def _cleanup(t: asyncio.Task) -> None:
-            if _bots.get(session_id) is t:
-                _bots.pop(session_id, None)
-                _conns.pop(session_id, None)
-
-        task.add_done_callback(_cleanup)
-
-    # from_dict() is a plain `cls(**data)`, so any extra key raises TypeError.
-    # `request_data` is the field meant for application payload, so session_id
-    # travels there and the rest of the body is filtered to what the dataclass
-    # actually accepts.
-    import dataclasses
-
-    accepted = {f.name for f in dataclasses.fields(SmallWebRTCRequest)}
-    payload = {k: v for k, v in body.items() if k in accepted}
-    payload["request_data"] = {
-        **(payload.get("request_data") or {}),
-        "session_id": session_id,
-    }
-
-    answer = await _get_handler().handle_web_request(
-        SmallWebRTCRequest.from_dict(payload), _on_connection
+    task = asyncio.create_task(
+        run_voice_bot(websocket, stores=stores, session_id=session_id)
     )
-    return answer
+    _bots[session_id] = task
+    try:
+        await task
+    finally:
+        if _bots.get(session_id) is task:
+            _bots.pop(session_id, None)
